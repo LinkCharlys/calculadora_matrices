@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      motivo:
+        description: "Motivo de la ejecución"
+        required: false
+        default: "manual"
 
 permissions:
   contents: read
@@ -13,52 +19,42 @@ jobs:
   calidad:
     name: Calidad y pruebas
     runs-on: ubuntu-latest
-
     steps:
       - name: Obtener el código
         uses: actions/checkout@v5
-
       - name: Instalar Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-dev.txt
-
       - name: Instalar dependencias
         run: pip install -r requirements-dev.txt
-
       - name: Ruff (lint)
         run: ruff check . --output-format=github
-
       - name: Ruff (formato)
         run: ruff format --check .
-
       - name: Pruebas unitarias y de API
         run: python -m pytest tests -v
+
   e2e:
     name: Pruebas end-to-end
     runs-on: ubuntu-latest
-
     steps:
       - name: Obtener el código
         uses: actions/checkout@v5
-
       - name: Instalar Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-dev.txt
-
       - name: Instalar dependencias y navegador
         run: |
           pip install -r requirements-dev.txt
           python -m playwright install --with-deps chromium
-
       - name: Construir y levantar la app
         run: docker compose up --build -d --wait
-
       - name: Playwright
         run: >
           python -m pytest tests_e2e -v
@@ -66,11 +62,9 @@ jobs:
           --tracing retain-on-failure
           --screenshot only-on-failure
           --output test-results
-
       - name: Logs de la app (si algo falló)
         if: failure()
         run: docker compose logs
-
       - name: Guardar trazas y capturas (si algo falló)
         if: failure()
         uses: actions/upload-artifact@v4
@@ -78,7 +72,70 @@ jobs:
           name: playwright-evidencia
           path: test-results/
           retention-days: 7
-
       - name: Apagar la app
         if: always()
         run: docker compose down
+
+  secretos:
+    name: Escaneo de secretos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Obtener el código con todo el historial
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: false
+
+  veredicto:
+    name: Veredicto y resumen.json
+    needs: [calidad, e2e, secretos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generar resumen.json
+        env:
+          RES_CALIDAD: ${{ needs.calidad.result }}
+          RES_E2E: ${{ needs.e2e.result }}
+          RES_SECRETOS: ${{ needs.secretos.result }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          RAMA: ${{ github.head_ref || github.ref_name }}
+          EVENTO: ${{ github.event_name }}
+          MOTIVO: ${{ github.event.inputs.motivo }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -c '
+          import json, os
+          etapas = {
+            "calidad": {"nombre": "Calidad y pruebas", "resultado": os.environ["RES_CALIDAD"]},
+            "e2e": {"nombre": "Pruebas end-to-end", "resultado": os.environ["RES_E2E"]},
+            "secretos": {"nombre": "Escaneo de secretos", "resultado": os.environ["RES_SECRETOS"]},
+          }
+          aprobado = all(e["resultado"] == "success" for e in etapas.values())
+          pr = int(os.environ["PR_NUM"]) if os.environ["PR_NUM"] else None
+          data = {
+            "veredicto": "aprobado" if aprobado else "rechazado",
+            "pr": pr,
+            "rama": os.environ["RAMA"],
+            "evento": os.environ["EVENTO"],
+            "motivo": os.environ["MOTIVO"] or None,
+            "run_id": int(os.environ["RUN_ID"]),
+            "run_url": os.environ["RUN_URL"],
+            "etapas": etapas,
+          }
+          with open("resumen.json", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+          '
+      - name: Subir artifact resumen
+        uses: actions/upload-artifact@v4
+        with:
+          name: resumen
+          path: resumen.json
+          retention-days: 7
+      - name: Fallar si alguna etapa falló
+        if: needs.calidad.result != 'success' || needs.e2e.result != 'success' || needs.secretos.result != 'success'
+        run: exit 1
