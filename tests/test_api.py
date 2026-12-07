@@ -15,6 +15,7 @@ def limpiar_repo():
     yield
     repo._data.clear()
     repo._next_id = 1
+   def error_intencional(: 
 
 
 def test_salud():
